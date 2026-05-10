@@ -1,0 +1,237 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GITHUB ACTIONS CI/CD PIPELINE
+# Blue-Green Deployment for SecureBank
+#
+# This pipeline runs automatically when:
+# - Code is pushed to 'main' branch (triggers Blue deployment)
+# - Code is pushed to 'release' branch (triggers Green deployment)
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: SecureBank Blue-Green CI/CD
+
+# ── Triggers ──────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches:
+      - main      # Push to main → update Blue (v1)
+      - release   # Push to release → update Green (v2)
+  pull_request:
+    branches:
+      - main
+
+# ── Environment Variables ─────────────────────────────────────────────────────
+env:
+  DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+  IMAGE_NAME: securebank
+
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+
+# ══════════════════════════════════════════════════════════════════════════════
+# JOB 1: TEST
+# Run automated tests before building anything.
+# WHY? Catch bugs before they reach production.
+# ══════════════════════════════════════════════════════════════════════════════
+  test:
+    name: 🧪 Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies (v1)
+        run: pip install -r app-v1/requirements.txt pytest requests
+
+      - name: Run v1 tests
+        run: |
+          cd app-v1
+
+          # Start the app in background for integration testing
+          python app.py &
+          APP_PID=$!
+
+          # Wait for app to start
+          sleep 3
+
+          # Test home endpoint
+          response=$(curl -s http://localhost:5000/)
+          version=$(echo $response | python3 -c "import sys,json; print(json.load(sys.stdin)['version'])")
+
+          if [ "$version" = "v1" ]; then
+            echo "✅ v1 home endpoint test passed"
+          else
+            echo "❌ v1 home endpoint test FAILED"
+            kill $APP_PID
+            exit 1
+          fi
+
+          # Test health endpoint
+          health_status=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/health)
+          if [ "$health_status" = "200" ]; then
+            echo "✅ v1 health check passed"
+          else
+            echo "❌ v1 health check FAILED (got $health_status)"
+            kill $APP_PID
+            exit 1
+          fi
+
+          # Test account endpoint
+          account_status=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/account/ACC001)
+          if [ "$account_status" = "200" ]; then
+            echo "✅ v1 account endpoint test passed"
+          else
+            echo "❌ v1 account endpoint test FAILED"
+            kill $APP_PID
+            exit 1
+          fi
+
+          kill $APP_PID
+          echo "✅ All v1 tests passed!"
+
+      - name: Install dependencies (v2)
+        run: pip install -r app-v2/requirements.txt pytest requests
+
+      - name: Run v2 tests
+        run: |
+          cd app-v2
+          python app.py &
+          APP_PID=$!
+          sleep 3
+
+          # Test that v2 has new features
+          response=$(curl -s http://localhost:5000/)
+          has_timestamp=$(echo $response | python3 -c "import sys,json; d=json.load(sys.stdin); print('yes' if 'timestamp' in d else 'no')")
+
+          if [ "$has_timestamp" = "yes" ]; then
+            echo "✅ v2 timestamp feature test passed"
+          else
+            echo "❌ v2 timestamp feature missing"
+            kill $APP_PID
+            exit 1
+          fi
+
+          # Test new metrics endpoint (only in v2)
+          metrics_status=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/metrics)
+          if [ "$metrics_status" = "200" ]; then
+            echo "✅ v2 metrics endpoint test passed"
+          else
+            echo "❌ v2 metrics endpoint missing"
+            kill $APP_PID
+            exit 1
+          fi
+
+          kill $APP_PID
+          echo "✅ All v2 tests passed!"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# JOB 2: BUILD AND PUSH DOCKER IMAGES
+# Only runs if tests pass.
+# ══════════════════════════════════════════════════════════════════════════════
+  build-and-push:
+    name: 🐳 Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: test    # Only run if 'test' job succeeded
+
+    # Only build on push to main/release (not on PRs)
+    if: github.event_name == 'push'
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: meta
+        run: |
+          # Use git commit SHA for unique, traceable image tags
+          TAG="${GITHUB_SHA::8}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "📦 Image tag: $TAG"
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and Push v1 Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app-v1
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/securebank:v1
+            ${{ secrets.DOCKER_USERNAME }}/securebank:v1-${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and Push v2 Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app-v2
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/securebank:v2
+            ${{ secrets.DOCKER_USERNAME }}/securebank:v2-${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+# ══════════════════════════════════════════════════════════════════════════════
+# JOB 3: DEPLOY
+# Applies the Kubernetes configuration.
+# In a real project, this would connect to a cloud Kubernetes cluster.
+# ══════════════════════════════════════════════════════════════════════════════
+  deploy:
+    name: 🚀 Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    needs: build-and-push
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # In production, you'd configure kubectl with your cloud credentials:
+      # - name: Configure kubectl
+      #   uses: azure/k8s-set-context@v1   (for Azure AKS)
+      #   OR
+      #   uses: aws-actions/amazon-eks@v1  (for AWS EKS)
+
+      - name: Simulate Deployment (for Minikube/local)
+        run: |
+          echo "🚀 Deployment Steps (in production):"
+          echo "1. kubectl apply -f k8s/blue-deployment.yaml"
+          echo "2. kubectl apply -f k8s/green-deployment.yaml"
+          echo "3. kubectl apply -f k8s/service.yaml"
+          echo "4. kubectl rollout status deployment/blue-deployment"
+          echo "5. kubectl rollout status deployment/green-deployment"
+          echo ""
+          echo "✅ YAML validation:"
+          cat k8s/blue-deployment.yaml | grep -E "image:|replicas:|version:" | head -10
+          echo ""
+          echo "🎯 Image tags deployed:"
+          echo "   Blue (v1): ${{ secrets.DOCKER_USERNAME }}/securebank:v1-${{ needs.build-and-push.outputs.image_tag }}"
+          echo "   Green (v2): ${{ secrets.DOCKER_USERNAME }}/securebank:v2-${{ needs.build-and-push.outputs.image_tag }}"
+
+      - name: Post Deployment Summary
+        run: |
+          echo "## 🎉 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Blue Image | \`securebank:v1-${{ needs.build-and-push.outputs.image_tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Green Image | \`securebank:v2-${{ needs.build-and-push.outputs.image_tag }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Branch | ${{ github.ref_name }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Commit | ${{ github.sha }} |" >> $GITHUB_STEP_SUMMARY

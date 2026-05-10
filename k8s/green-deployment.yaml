@@ -1,0 +1,72 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GREEN DEPLOYMENT (Version 2 - New Version)
+# ─────────────────────────────────────────────────────────────────────────────
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: green-deployment
+  labels:
+    app: securebank
+    version: v2
+    environment: green
+
+spec:
+  replicas: 3
+
+  selector:
+    matchLabels:
+      app: securebank
+      environment: green    # ← Different label from Blue
+
+  template:
+    metadata:
+      labels:
+        app: securebank
+        environment: green   # ← This is what distinguishes Green from Blue
+        version: v2
+
+    spec:
+      containers:
+        - name: securebank-green
+          image: likithar22/securebank:v2    # ← Version 2!
+
+          ports:
+            - containerPort: 5000
+
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "100m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          env:
+            - name: PORT
+              value: "5000"
+            - name: ENVIRONMENT
+              value: "green"
+            - name: VERSION
+              value: "v2"
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0

@@ -1,0 +1,90 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# BLUE DEPLOYMENT (Version 1 - Current Stable)
+# ─────────────────────────────────────────────────────────────────────────────
+# A Deployment is like a "manager" that ensures the right number of
+# Pods (containers) are always running.
+# ─────────────────────────────────────────────────────────────────────────────
+
+apiVersion: apps/v1      # Which Kubernetes API version to use
+kind: Deployment         # We're creating a Deployment (not a Pod or Service)
+
+metadata:
+  name: blue-deployment  # The name of this Deployment
+  labels:
+    app: securebank      # Labels help organize and select resources
+    version: v1
+    environment: blue
+
+spec:
+  replicas: 3            # Run 3 copies (Pods) of this app
+                         # WHY 3? High availability — if 1 Pod crashes,
+                         # 2 others keep serving traffic
+
+  selector:
+    matchLabels:
+      app: securebank
+      environment: blue  # This Deployment manages Pods with THESE labels
+
+  template:             # This is the template for each Pod
+    metadata:
+      labels:
+        app: securebank
+        environment: blue    # ← IMPORTANT: This label routes traffic
+        version: v1
+
+    spec:
+      containers:
+        - name: securebank-blue
+          # Replace 'yourusername' with your Docker Hub username
+          image: likithar22/securebank:v1
+          
+          ports:
+            - containerPort: 5000    # The port the app listens on
+
+          # ── Resource Limits ────────────────────────────────────────────────
+          # WHY? Prevents one Pod from using all resources and starving others.
+          resources:
+            requests:               # Minimum resources this Pod needs
+              memory: "64Mi"        # 64 Megabytes of RAM
+              cpu: "100m"           # 100 millicores (0.1 CPU core)
+            limits:                 # Maximum resources allowed
+              memory: "128Mi"       # 128 MB max RAM
+              cpu: "200m"           # 0.2 CPU core max
+
+          # ── Liveness Probe ────────────────────────────────────────────────
+          # Kubernetes will call /health every 30 seconds.
+          # If it fails, Kubernetes RESTARTS the Pod automatically.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15    # Wait 15s before first check
+            periodSeconds: 30          # Check every 30 seconds
+
+          # ── Readiness Probe ───────────────────────────────────────────────
+          # Kubernetes only sends traffic to a Pod when this passes.
+          # WHY? Prevents sending customers to a Pod that's still starting up.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          # ── Environment Variables ─────────────────────────────────────────
+          env:
+            - name: PORT
+              value: "5000"
+            - name: ENVIRONMENT
+              value: "blue"
+            - name: VERSION
+              value: "v1"
+
+  # ── Rolling Update Strategy ───────────────────────────────────────────────
+  # Even within a Deployment, updates happen gradually.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1           # Can temporarily have 1 extra Pod during update
+      maxUnavailable: 0     # NEVER have less than requested Pods
+                            # WHY? Zero downtime even for internal updates
